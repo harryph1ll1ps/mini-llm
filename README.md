@@ -1,6 +1,8 @@
 # mini-llm
 
-## Learnings about how LLMs work
+## About this project
+
+## LLM learnings
 
 <table>
   <tr>
