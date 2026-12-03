@@ -2,8 +2,6 @@
 
 ## About this project
 
-# mini-llm
-
 A small GPT-style language model built from scratch in PyTorch, to learn how LLMs work.
 
 **What it does**
@@ -27,7 +25,6 @@ A small GPT-style language model built from scratch in PyTorch, to learn how LLM
 - Not built for scale: about 5,000 stories, sized to run on a laptop CPU.
 
 ## LLM learnings
-
 
 <table>
   <tr>
