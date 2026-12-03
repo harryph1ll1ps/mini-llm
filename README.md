@@ -2,7 +2,32 @@
 
 ## About this project
 
+# mini-llm
+
+A small GPT-style language model built from scratch in PyTorch, to learn how LLMs work.
+
+**What it does**
+
+1. Downloads 5,000 TinyStories from Hugging Face into `corpus.txt` (`download-data.py`).
+2. Tokenises the text at character level: one token per unique character.
+3. Splits it 90/10 into train and test sets and serves random batches of next-token sequences.
+4. Embeds tokens and adds learned positional embeddings.
+5. Runs them through 4 transformer blocks: multi-head causal self-attention, a ReLU feed-forward network, residual connections and LayerNorm.
+6. Projects to a score for every character in the vocabulary (the LM head).
+7. Trains with cross-entropy loss and AdamW, logging train and test loss.
+8. Generates 500 characters one at a time by sampling from the predicted distribution.
+
+**What it doesn't do**
+
+- No subword tokenizer (BPE); characters only.
+- No post-training: no fine-tuning, alignment or RLHF, so it is a base model that only continues text.
+- No KV cache, and no temperature, top-k or top-p sampling.
+- No modern components such as RoPE, RMSNorm, SwiGLU or mixture-of-experts.
+- No checkpoint saving, so it retrains every run.
+- Not built for scale: about 5,000 stories, sized to run on a laptop CPU.
+
 ## LLM learnings
+
 
 <table>
   <tr>
