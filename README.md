@@ -2,7 +2,7 @@
 
 ## About this project
 
-A small GPT-style language model built from scratch in PyTorch, to learn how LLMs work.
+A small GPT-style language model built from scratch in PyTorch, to learn how LLMs work. This was my work from following Andrej Karpathy's video. At some point I aim to extend the project and refactor.
 
 **What it does**
 
