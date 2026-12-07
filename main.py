@@ -25,6 +25,8 @@ N_EMBD = 128
 N_HEAD = 4
 N_LAYER = 4
 DROPOUT = 0.2
+TRAINING_ON = True
+
 
 # ============================
 # ===== CORPUS RETRIEVAL =====
@@ -129,7 +131,7 @@ class Head(nn.Module):
                         # NOTE: C gets transformed from N_EMBD to head_size
         q = self.query(x) # (B, T, C = head_size)
 
-        # *** DOT PRODUCT OF QUERY AND KEY BECOMES THE WEIGHT ***
+        # *** DOT PRODUCT OF QUERY AND KEY^T BECOMES THE WEIGHTS (T,T) ***
         # [1.0, 0.4,-0.9] dot every token's query with every token's key
         # [0.7, 0.3, 1.2] = affinity scores (how much each token in that row cares
         # [0.2, 0.6, 0.2] about each token in that column [same batch]), future still included
@@ -162,7 +164,7 @@ class Head(nn.Module):
         # [1.0, 0.0, 0.0]   [1, 4]   [1.0, 4.0] the weighted sum of what the token saw
         # [0.6, 0.4, 0.0] @ [3, 0] = [1.8, 2.4] from previous tokens (v) * how much it cares (wei)
         # [0.3, 0.4, 0.3]   [5, 2]   [3.0, 1.8] 
-        out = wei @ v # (B, T, T) @ (B, T, C) -> (B, T, C)
+        out = wei @ v # (B, T, T) @ (B, T, C) -> (B, T, C = head_size)
 
         return out
 
@@ -249,11 +251,11 @@ class Block(nn.Module):
         # inside a head, each token’s vector is compressed from N_EMBD to head_size
         head_size = n_embd // n_head # used to split the embedding dimensions evenly across N_HEAD
 
-        # communication: run self-attention to get the raw vector numbers
-        self.sa = MultiHeadAttention(n_head, head_size)
+        # communication: run multi-head attention to get context aware representations
+        self.sa = MultiHeadAttention(n_head, head_size) # (B, T, C = N_EMBD)
 
         # computation: ffwd turns the vector numbers into something more useful for predicting the next token
-        self.ffwd = FeedForward(n_embd)
+        self.ffwd = FeedForward(n_embd) # (B, T, C = N_EMBD)
 
         # LayerNorm resets each token’s vector to a consistent scale (mean = 0, stdev = 1) 
         # before it enters attention or the feed-forward.
@@ -321,10 +323,10 @@ class TransformerLanguageModel(nn.Module):
         x = tok_emb + pos_emb # (B, T, C = N_EMBD) - pos_emb gets repeated B times before adding
 
         # run through transformer layers so each token vector becomes context-aware
-        x = self.blocks(x) # (B, T, C)
+        x = self.blocks(x) # (B, T, C = N_EMBD)
 
         # final layer norm before the lm_head
-        x = self.ln_f(x) # (B, T, C)
+        x = self.ln_f(x)
 
         # runs on each of the (B, T) positions, and produces a logit (score) for each potential output token (C)
         logits = self.lm_head(x) # (B, T, C = VOCAB_SIZE)
@@ -384,9 +386,7 @@ print(sum(p.numel() for p in model.parameters()) / 1e6, "M parameters")
 # create a PyTorch optimizer
 optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE) # params are all learnable weights (embeddings, attention, ffwd, layer norms, lm_head)
 
-ON = True
-
-if ON:
+if TRAINING_ON:
     for step in range(MAX_ITERS):
 
         # occasionally evaluate the loss on train and test sets
