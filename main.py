@@ -1,10 +1,17 @@
 from __future__ import annotations # lets the "X | None" type hints work on Python < 3.10
 
+import argparse
+import json
+import math
+import time
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
-from dataclasses import dataclass, field
-from typing import Literal
+from dataclasses import dataclass, asdict, field, replace
+from pathlib import Path
+from typing import Callable, Literal
+
+REPO_ROOT = Path(__file__).resolve().parent
 
 # ===========================
 # ===== HYPERPARAMETERS =====
@@ -20,7 +27,7 @@ class Config:
 
     This gets passed down into each module instead of the modules reaching
     out to globals, so two models with different settings can exist at once
-    (needed later for comparing variants in a single run).
+    (needed for comparing variants in a single run).
     """
 
     # --- data ---
@@ -33,6 +40,15 @@ class Config:
     eval_interval: int = 500               # how often to stop and measure train/test loss
     eval_iters: int = 50                   # how many batches to average when measuring loss
     learning_rate: float = 1e-3            # small models tolerate a higher LR
+                                           # with a schedule this is the PEAK lr, not a constant
+
+    # --- training recipe (see PRESETS) ---
+    schedule: str = "warmup_cosine"        # name from SCHEDULES
+    warmup_steps: int = 100                # short careful steps while Adam learns what "steep" means
+    lr_min: float = 1e-4                   # where the cosine curve lands at max_iters
+    grad_clip: float | None = 1.0          # leash on one update's size; None turns clipping off
+    weight_decay: float = 0.1              # "use it or lose it" pressure on the weights
+    decay_matrices_only: bool = True       # exempt biases + LayerNorm gains (their neutral is 1, not 0)
 
     # --- model ---
     n_embd: int = 128                      # width of each token's vector
@@ -53,21 +69,180 @@ class Config:
         return self.n_embd // self.n_head   # splits the embedding dimensions evenly across n_head
 
 
-cfg = Config()
+# Named recipes. "baseline" reproduces what this repo did before the recipe existed:
+# a flat learning rate, no clipping, and AdamW's own default decay applied to every
+# parameter (including the LayerNorm gains, which is the thing "modern" fixes).
+PRESETS: dict[str, dict] = {
+    "baseline": dict(
+        schedule="constant",
+        grad_clip=None,
+        weight_decay=0.01,          # torch.optim.AdamW's default, which we were silently using
+        decay_matrices_only=False,
+    ),
+    "modern": dict(
+        schedule="warmup_cosine",
+        warmup_steps=100,
+        lr_min=1e-4,
+        grad_clip=1.0,
+        weight_decay=0.1,
+        decay_matrices_only=True,
+    ),
+}
 
-torch.manual_seed(cfg.seed)
+
+# ===========================
+# ===== LR SCHEDULES ========
+# ===========================
+
+# A schedule is a pure function of the step: no model, no optimizer, no state.
+# That makes it trivial to test and to plot before you trust it.
+
+def constant(step: int, cfg: Config) -> float:
+    """ the same stride length for the whole run """
+    return cfg.learning_rate
+
+
+def warmup_cosine(step: int, cfg: Config) -> float:
+    """
+    Short careful steps, then long strides, then shuffling into the bottom.
+
+    Warmup: Adam sizes each step by comparing the current gradient to how big
+    gradients usually are, but on step 0 it has no "usually" - so it would take a
+    full-sized step in a direction guessed from one batch. Ramping up avoids that.
+
+    Cosine decay: the learning rate sets how far you move each step, so a big
+    stride steps over the bottom of the valley instead of landing in it. Decaying
+    lets the model actually settle.
+    """
+    # --- warmup: ramp linearly up to the peak lr ---
+    if cfg.warmup_steps > 0 and step < cfg.warmup_steps:
+        return cfg.learning_rate * (step + 1) / cfg.warmup_steps
+
+    # --- cosine decay: peak lr -> lr_min across the remaining steps ---
+    decay_steps = max(1, cfg.max_iters - cfg.warmup_steps)
+    progress = (step - cfg.warmup_steps) / decay_steps     # 0.0 at the start of decay, 1.0 at the end
+    progress = min(1.0, max(0.0, progress))                # clamp, so stepping past max_iters just holds lr_min
+
+    # cos goes 1 -> -1 as progress goes 0 -> 1, so (1 + cos)/2 goes 1 -> 0
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return cfg.lr_min + (cfg.learning_rate - cfg.lr_min) * cosine
+
+
+SCHEDULES: dict[str, Callable[[int, Config], float]] = {
+    "constant": constant,
+    "warmup_cosine": warmup_cosine,
+}
+
+
+# ===========================
+# ===== TRAINING RECIPE =====
+# ===========================
+
+@dataclass
+class UpdateStats:
+    """ what one optimizer update did, so a run can be measured rather than guessed at """
+    lr: float
+    grad_norm: float   # the size of the update BEFORE clipping
+    clipped: bool
+
+
+def grad_norm(model: nn.Module) -> float:
+    """ the single number clipping compares against: the L2 norm over every gradient at once """
+    squares = [
+        (p.grad.detach() ** 2).sum()
+        for p in model.parameters() if p.grad is not None
+    ]
+    if not squares:
+        return 0.0
+    return torch.sqrt(torch.stack(squares).sum()).item()
+
+
+class TrainingRecipe:
+    """
+    Owns everything about *how* an update is applied: the optimizer, which
+    parameters get weight decay, the gradient leash, and the learning rate
+    for each step.
+
+    The caller only needs to know: build it with a model, then call
+    apply_update(step) after loss.backward(). Keeping the ordering in here
+    means a caller cannot get it wrong (clip has to happen after backward
+    and before step, which is easy to typo in a training loop).
+    """
+
+    def __init__(self, model: nn.Module, cfg: Config) -> None:
+        self.model = model
+        self.cfg = cfg
+        self.lr_at = SCHEDULES[cfg.schedule]
+        self.optimizer = torch.optim.AdamW(self._param_groups(model, cfg), lr=cfg.learning_rate)
+        self.clip_count = 0   # how many times the leash actually caught something
+
+    @staticmethod
+    def _param_groups(model: nn.Module, cfg: Config) -> list[dict]:
+        """
+        Split the parameters into "gets weight decay" and "doesn't".
+
+        Weight grids are 2D; biases and LayerNorm gains are 1D. That one check
+        sorts them. The 1D ones are exempt because a LayerNorm gain's neutral
+        setting is 1, not 0 - decaying it toward zero just turns the volume
+        down on a knob we added deliberately.
+        """
+        if not cfg.decay_matrices_only:
+            # one group, everything decayed (what AdamW does by default)
+            return [{"params": list(model.parameters()), "weight_decay": cfg.weight_decay}]
+
+        decay = [p for p in model.parameters() if p.dim() >= 2]
+        no_decay = [p for p in model.parameters() if p.dim() < 2]
+        return [
+            {"params": decay, "weight_decay": cfg.weight_decay},
+            {"params": no_decay, "weight_decay": 0.0},
+        ]
+
+    def _set_lr(self, lr: float) -> None:
+        for group in self.optimizer.param_groups:
+            group["lr"] = lr
+
+    def apply_update(self, step: int) -> UpdateStats:
+        """
+        Apply one update. Call this after loss.backward().
+
+        Order matters and is the reason this lives behind one method:
+        set the lr for this step -> clip -> step -> clear the gradients.
+        """
+        lr = self.lr_at(step, self.cfg)
+        self._set_lr(lr)
+
+        if self.cfg.grad_clip is not None:
+            # clip_grad_norm_ returns the norm BEFORE clipping, and scales every
+            # gradient by threshold/norm if it was over - so the direction of the
+            # update is preserved exactly and only its length is capped
+            measured = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.grad_clip).item()
+            clipped = measured > self.cfg.grad_clip
+        else:
+            # not clipping, but still measure, so an unclipped run can tell us
+            # whether clipping would ever have fired
+            measured = grad_norm(self.model)
+            clipped = False
+
+        if clipped:
+            self.clip_count += 1
+
+        self.optimizer.step()
+        self.optimizer.zero_grad(set_to_none=True)
+
+        return UpdateStats(lr=lr, grad_norm=measured, clipped=clipped)
+
 
 # ============================
 # ===== CORPUS RETRIEVAL =====
 # ============================
 
 # get the text corpus
-with open('corpus.txt', 'r', encoding='utf-8') as f:
+with open(REPO_ROOT / 'corpus.txt', 'r', encoding='utf-8') as f:
     text = f.read()
 
 # get the unique characters in the text (vocabulary set)
 chars = sorted(list(set(text)))
-cfg.vocab_size = len(chars)
+VOCAB_SIZE = len(chars)
 
 # ===========================
 # ===== TOKENISATION ========
@@ -88,17 +263,16 @@ def decode(l: list[int]) -> str:
     return "".join(int_to_char[i] for i in l)
 
 
-# split the encoded corpus into train and test data
-encoded_corpus = torch.tensor(encode(text), dtype=torch.long)
-n = int(cfg.training_data_proportion * len(encoded_corpus))
-train_data = encoded_corpus[:n]
-test_data = encoded_corpus[n:]
+def split_corpus(cfg: Config) -> dict[str, torch.Tensor]:
+    """ split the encoded corpus into train and test data """
+    encoded_corpus = torch.tensor(encode(text), dtype=torch.long)
+    n = int(cfg.training_data_proportion * len(encoded_corpus))
+    return {"train": encoded_corpus[:n], "test": encoded_corpus[n:]}
 
 
-def get_batch(split: Literal["train", "test"], cfg: Config) -> tuple[torch.Tensor, torch.Tensor]:
+def get_batch(data: torch.Tensor, cfg: Config) -> tuple[torch.Tensor, torch.Tensor]:
     """ get numerous sequences of tokens (x) and the corresponding n+1 target tokens (y) """
     # generate a batch of data of inputs x and targets y
-    data = train_data if split == "train" else test_data
     ix = torch.randint(len(data) - cfg.block_size, (cfg.batch_size, )) # generates B random starting positions with T space available
     x = torch.stack([data[i:i+cfg.block_size] for i in ix]) # get the T tokens to predict from, for the starting point of each B (B,T)
     y = torch.stack([data[i+1:i+cfg.block_size+1] for i in ix]) # shift by 1, since n tokens should predict the n+1 token (B,T)
@@ -107,7 +281,7 @@ def get_batch(split: Literal["train", "test"], cfg: Config) -> tuple[torch.Tenso
 
 
 @torch.no_grad() # when running this fn, don't calculate gradients
-def estimate_loss(cfg: Config) -> dict[str, torch.Tensor]:
+def estimate_loss(model: nn.Module, splits: dict[str, torch.Tensor], cfg: Config) -> dict[str, float]:
     """
     take a number of random batches and avg their losses
 
@@ -116,15 +290,15 @@ def estimate_loss(cfg: Config) -> dict[str, torch.Tensor]:
     out = {}
     model.eval() # put the model in eval mode (some NN's behave differently - here it turns dropout off)
 
-    for split in ["train", "test"]:
+    for split, data in splits.items():
         losses = torch.zeros(cfg.eval_iters) # [0, 0, 0, 0, 0, ..., 0]
         for k in range(cfg.eval_iters):
-            X, Y = get_batch(split, cfg)
+            X, Y = get_batch(data, cfg)
             _, loss = model(X, Y)
             losses[k] = loss.item() # save the loss number into the array
 
         # after calculating the loss on eval_iters predictions, take the mean
-        out[split] = losses.mean()
+        out[split] = losses.mean().item()
 
     model.train() # set the model back to train mode
     return out
@@ -403,48 +577,157 @@ class TransformerLanguageModel(nn.Module):
         return tok_sequence
 
 
-model = TransformerLanguageModel(cfg).to(cfg.device)
+# ===========================
+# ===== RUN LOGGING  ========
+# ===========================
 
-# print the number of learnable parameters (numel = number of elements in each weight tensor)
-print(sum(p.numel() for p in model.parameters()) / 1e6, "M parameters")
+# One directory per run, so two runs can be compared after the fact instead of
+# squinting at scrollback. At this size seed noise can be larger than the effect
+# being measured, so a single run of each arm proves nothing - hence --seed.
+
+def write_run(run_dir: Path, cfg: Config, rows: list[dict], summary: dict, sample: str) -> None:
+    """ dump everything needed to compare this run against another one """
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    (run_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")
+    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (run_dir / "sample.txt").write_text(sample, encoding="utf-8")
+
+    columns = ["step", "train_loss", "test_loss", "lr", "grad_norm"]
+    lines = [",".join(columns)]
+    lines += [",".join(f"{row[c]:.6g}" for c in columns) for row in rows]
+    (run_dir / "metrics.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
 
 # ===========================
 # ===== TRAINING  ===========
 # ===========================
 
-# create a PyTorch optimizer
-optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.learning_rate) # params are all learnable weights (embeddings, attention, ffwd, layer norms, lm_head)
+def train(cfg: Config, log_dir: Path | None = None) -> dict:
+    """
+    Train one model under one config and return its summary.
 
-ON = True
+    Returns the numbers worth comparing between runs, and writes the full
+    per-eval trace to log_dir if one is given.
+    """
+    torch.manual_seed(cfg.seed)
 
-if ON:
+    splits = split_corpus(cfg)
+    model = TransformerLanguageModel(cfg).to(cfg.device)
+    recipe = TrainingRecipe(model, cfg)
+
+    param_count = sum(p.numel() for p in model.parameters())
+    print(param_count / 1e6, "M parameters")
+
+    rows: list[dict] = []
+    last_stats = UpdateStats(lr=cfg.learning_rate, grad_norm=0.0, clipped=False)
+    peak_grad_norm = 0.0
+    started = time.time()
+
     for step in range(cfg.max_iters):
 
         # occasionally evaluate the loss on train and test sets
         if step % cfg.eval_interval == 0:
-            losses = estimate_loss(cfg)
-            print(f"step {step}: train loss {losses['train']:.4f}, test loss {losses['test']:.4f}")
+            losses = estimate_loss(model, splits, cfg)
+            rows.append(dict(step=step, train_loss=losses["train"], test_loss=losses["test"],
+                             lr=last_stats.lr, grad_norm=last_stats.grad_norm))
+            print(f"step {step}: train loss {losses['train']:.4f}, test loss {losses['test']:.4f}, "
+                  f"lr {last_stats.lr:.2e}, grad norm {last_stats.grad_norm:.3f}")
 
         # sample a batch of data
-        xb, yb = get_batch("train", cfg)
+        xb, yb = get_batch(splits["train"], cfg)
 
         # evaluate the loss
         logits, loss = model(xb, yb)
 
-        # erases the gradients from the previous training step
-        optimizer.zero_grad(set_to_none=True)
-
         # calculating this step's gradients (how much should each weight move to reduce the loss)
         loss.backward()
 
-        # actually change all of the weights
-        optimizer.step()
+        # the recipe owns the rest: lr for this step, clipping, stepping, clearing gradients
+        last_stats = recipe.apply_update(step)
+        peak_grad_norm = max(peak_grad_norm, last_stats.grad_norm)
+
+    elapsed = time.time() - started
 
     # final evaluation after the last training step
-    losses = estimate_loss(cfg)
+    losses = estimate_loss(model, splits, cfg)
+    rows.append(dict(step=cfg.max_iters, train_loss=losses["train"], test_loss=losses["test"],
+                     lr=last_stats.lr, grad_norm=last_stats.grad_norm))
     print(f"step {cfg.max_iters}: train loss {losses['train']:.4f}, test loss {losses['test']:.4f}")
 
-# Print: starting from a single token (ID 0) and generate 500 new tokens
-context = torch.zeros((1, 1), dtype=torch.long, device=cfg.device)
-generated = model.generate(context, max_new_toks=500)
-print(decode(generated[0].tolist()))
+    # Print: starting from a single token (ID 0) and generate 500 new tokens
+    context = torch.zeros((1, 1), dtype=torch.long, device=cfg.device)
+    generated = model.generate(context, max_new_toks=500)
+    sample = decode(generated[0].tolist())
+    print(sample)
+
+    tokens_seen = cfg.max_iters * cfg.batch_size * cfg.block_size
+    summary = dict(
+        final_train_loss=losses["train"],
+        final_test_loss=losses["test"],
+        param_count=param_count,
+        wall_seconds=round(elapsed, 1),
+        tokens_per_sec=round(tokens_seen / elapsed),
+        clip_fires=recipe.clip_count,
+        peak_grad_norm=round(peak_grad_norm, 3),
+        schedule=cfg.schedule,
+        seed=cfg.seed,
+    )
+
+    if log_dir is not None:
+        write_run(log_dir, cfg, rows, summary, sample)
+        print(f"wrote {log_dir}")
+
+    return summary
+
+
+def build_config(args: argparse.Namespace) -> Config:
+    """ start from a named preset, then apply any explicit overrides from the CLI """
+    cfg = replace(Config(), **PRESETS[args.preset], vocab_size=VOCAB_SIZE)
+
+    if args.seed is not None:
+        cfg = replace(cfg, seed=args.seed)
+    if args.max_iters is not None:
+        cfg = replace(cfg, max_iters=args.max_iters)
+    if args.schedule is not None:
+        cfg = replace(cfg, schedule=args.schedule)
+    if args.warmup_steps is not None:
+        cfg = replace(cfg, warmup_steps=args.warmup_steps)
+    if args.weight_decay is not None:
+        cfg = replace(cfg, weight_decay=args.weight_decay)
+    if args.grad_clip is not None:
+        clip = None if args.grad_clip.lower() == "none" else float(args.grad_clip)
+        cfg = replace(cfg, grad_clip=clip)
+    if args.decay_all:
+        cfg = replace(cfg, decay_matrices_only=False)
+
+    return cfg
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train the mini GPT under a named training recipe.")
+    parser.add_argument("--preset", choices=sorted(PRESETS), default="modern")
+    parser.add_argument("--run-name", default=None, help="directory under runs/ to log into")
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--max-iters", type=int, default=None)
+    # ablation overrides: peel one piece off a preset at a time
+    parser.add_argument("--schedule", choices=sorted(SCHEDULES), default=None)
+    parser.add_argument("--warmup-steps", type=int, default=None)
+    parser.add_argument("--grad-clip", default=None, help='a float, or "none" to turn clipping off')
+    parser.add_argument("--weight-decay", type=float, default=None)
+    parser.add_argument("--decay-all", action="store_true", help="also decay biases and LayerNorm gains")
+    parser.add_argument("--no-log", action="store_true", help="do not write anything under runs/")
+    args = parser.parse_args()
+
+    cfg = build_config(args)
+
+    log_dir = None
+    if not args.no_log:
+        name = args.run_name or f"{args.preset}-seed{cfg.seed}"
+        log_dir = REPO_ROOT / "runs" / name
+
+    train(cfg, log_dir)
+
+
+if __name__ == "__main__":
+    main()
